@@ -10,6 +10,7 @@
   <Other file="%ModDir%/Lua/WardrobeSwitcherServer.lua" />
   <Other file="%ModDir%/CSharp/Client/WardrobeRendering.cs" />
   <Other file="%ModDir%/CSharp/Client/WardrobeVisualOverridePlugin.cs" />
+  <Other file="%ModDir%/CSharp/Client/WAPI.cs" />
   <Other file="%ModDir%/CSharp/Client/WardrobeFileLogger.cs" />
   <Other file="%ModDir%/CSharp/Client/WardrobePersistence.cs" />
   <Other file="%ModDir%/CSharp/Client/WardrobeVisualOverride.cs" />

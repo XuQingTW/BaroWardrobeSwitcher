@@ -37,6 +37,7 @@ namespace BaroWardrobeSwitcher
             bool hasPackage = ConfigService != null &&
                 PluginService != null &&
                 PluginService.TryGetPackageForPlugin<WardrobeVisualOverridePlugin>(out package);
+            WAPI.Register(hasPackage ? package : null);
             if (hasPackage &&
                 ConfigService.TryGetConfig(package, "PanelKey", out ISettingBase<string> panelKey))
             {
@@ -101,6 +102,7 @@ namespace BaroWardrobeSwitcher
             VisualOverride.SetOverrideGeneSplicerAppearanceSetting(null, null);
             VisualOverride.ClearAll();
             harmonyInstance?.UnpatchSelf();
+            WAPI.UnRegister();
             LuaCsLogger.Log("[Baro Wardrobe Switcher] C# visual override disposed.");
         }
     }

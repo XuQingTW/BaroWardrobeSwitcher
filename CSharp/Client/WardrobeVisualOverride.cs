@@ -177,6 +177,8 @@ namespace BaroWardrobeSwitcher
             PatchStates["Ragdoll.PlayImpactSound"] = new PatchState(required: false);
             PatchStates["Affliction.GetBodyTint"] = new PatchState(required: false);
             PatchStates["Affliction.GetFaceTint"] = new PatchState(required: false);
+            PatchStates["Wearable.GenerationTrace"] = new PatchState(required: false);
+            PatchStates["Rand.ConflictTrace"] = new PatchState(required: false);
         }
 
         // 遊戲更新後若 hook 失效，先核對實際方法簽章與相容性探針，再調整註冊。
@@ -197,6 +199,24 @@ namespace BaroWardrobeSwitcher
                 prefix: new HarmonyMethod(
                     typeof(WardrobeEntityRemoveAllPatch),
                     nameof(WardrobeEntityRemoveAllPatch.Prefix)));
+
+            PatchTarget(
+                harmony,
+                "Rand.ConflictTrace",
+                AccessTools.Method(typeof(Rand), "CheckRandThreadSafety", new[] { typeof(Rand.RandSync) }),
+                prefix: AccessTools.Method(typeof(WardrobeRandConflictTracePatch), "Prefix"),
+                required: false);
+
+            PatchTarget(
+                harmony,
+                "Wearable.GenerationTrace",
+                AccessTools.Constructor(typeof(Wearable), new[] { typeof(Item), typeof(ContentXElement) }),
+                prefix: AccessTools.Method(typeof(WardrobeWearableGenerationPatch), "Prefix"),
+                finalizer: AccessTools.Method(typeof(WardrobeWearableGenerationPatch), "Finalizer"),
+                required: false);
+            WardrobeFileLogger.TraceGeneration("diagnostics.installed",
+                "wearableHook=" + PatchApplied("Wearable.GenerationTrace") +
+                " randHook=" + PatchApplied("Rand.ConflictTrace"));
 
             PatchTarget(
                 harmony,

@@ -75,7 +75,6 @@ pcall(function()
 end)
 local VisualOverride = nil
 local visualOverrideFailure = nil
-local visualOverrideDiagnostics = nil
 local WardrobePersistence = nil
 local wardrobePersistenceFailure = nil
 local globalTick = 0
@@ -278,7 +277,7 @@ local pendingNetworkAppliesByCharacterId = {}
 local pendingNetworkClearsByCharacterId = {}
 local lastAppliedNetworkLookSignatureByCharacterKey = {}
 local suppressedNetworkAppliesByCharacterKey = {}
-local clientPersistPathCache = nil
+
 local lastSessionKey = nil
 local lastSessionObject = nil
 local sessionObjectObserved = false
@@ -592,15 +591,28 @@ end
 -- Keep later helpers on one table so standard Lua compilers stay below
 -- their 200-local limit without exposing implementation details globally.
 
+function Helpers.createWardrobeApi()
+    local ok, api = pcall(
+        LuaUserData.CreateStatic, "BaroWardrobeSwitcher.WAPI"
+    )
+    if not ok then return nil, tostring(api) end
+    if api == nil then
+        return nil, "C# wardrobe API was not registered by the plugin."
+    end
+
+    local versionOk, version = pcall(function() return api.GetVersion() end)
+    if not versionOk then return nil, tostring(version) end
+    if tostring(version) ~= EXPECTED_CSHARP_VERSION then
+        return nil, "C# wardrobe version mismatch: expected " ..
+            EXPECTED_CSHARP_VERSION .. ", loaded " .. tostring(version) .. "."
+    end
+    return api
+end
+
 function Helpers.ensureFileLogger()
-    if Helpers.fileLogger ~= nil then return Helpers.fileLogger end
-    pcall(function()
-        LuaUserData.RegisterType("BaroWardrobeSwitcher.WardrobeFileLogger")
-    end)
-    local ok, logger = pcall(function()
-        return LuaUserData.CreateStatic("BaroWardrobeSwitcher.WardrobeFileLogger", true)
-    end)
-    if ok then Helpers.fileLogger = logger end
+    if Helpers.fileLogger == nil then
+        Helpers.fileLogger = Helpers.createWardrobeApi()
+    end
     return Helpers.fileLogger
 end
 
@@ -624,6 +636,23 @@ function Helpers.debugLog(message)
     Helpers.writeLog("DEBUG", line)
 end
 
+function Helpers.traceGeneration(stage, details, throttleKey)
+    pcall(function()
+        Helpers.generationTraceTicks = Helpers.generationTraceTicks or {}
+        local previous = throttleKey ~= nil and Helpers.generationTraceTicks[throttleKey] or nil
+        if previous ~= nil and globalTick - previous < 60 then return end
+        if throttleKey ~= nil then Helpers.generationTraceTicks[throttleKey] = globalTick end
+        if stage == "prefab.request" and debug ~= nil and type(debug.traceback) == "function" then
+            details = tostring(details) .. " caller=" .. debug.traceback("", 2)
+        end
+        local logger = Helpers.ensureFileLogger()
+        if logger ~= nil then
+            logger.TraceGeneration(tostring(stage), "tick=" .. tostring(globalTick) ..
+                " gateActive=" .. tostring(initialEquipGateActive) .. " " .. tostring(details or ""))
+        end
+    end)
+end
+
 function Helpers.clientLogPath()
     local logger = Helpers.ensureFileLogger()
     if logger ~= nil and logger.GetPath ~= nil then
@@ -633,29 +662,7 @@ function Helpers.clientLogPath()
     return "WardrobeClient.log"
 end
 
-function Helpers.clientPersistPath()
-    if clientPersistPathCache ~= nil then return clientPersistPathCache end
 
-    local source = nil
-    pcall(function()
-        if debug ~= nil and debug.getinfo ~= nil then
-            local info = debug.getinfo(1, "S")
-            source = info ~= nil and info.source or nil
-        end
-    end)
-
-    if source ~= nil then
-        source = tostring(source):gsub("^@", ""):gsub("\\", "/")
-        local root = source:match("^(.*)/Lua/WardrobeSwitcher%.lua$")
-        if root ~= nil and root ~= "" then
-            clientPersistPathCache = root .. "/PersistentClientLook.txt"
-            return clientPersistPathCache
-        end
-    end
-
-    clientPersistPathCache = "PersistentClientLook.txt"
-    return clientPersistPathCache
-end
 
 function Helpers.escapePersistentValue(value)
     return tostring(value or "")
@@ -1042,16 +1049,7 @@ function Helpers.deleteSinglePlayerProfile(character)
         tostring(deleted)
 end
 
-function Helpers.readLegacyPersistentClientLookLine()
-    local path = Helpers.clientPersistPath()
-    local file = io.open(path, "r")
-    if file == nil then return false, path, "missing" end
 
-    local line = file:read("*l")
-    file:close()
-    if line == nil or tostring(line) == "" then return nil, path, "empty or truncated" end
-    return tostring(line), path
-end
 
 function Helpers.restorePersistentClientLookLine(line, source)
     local parsed, parseReason = Core.parseLegacyClientLookLine(tostring(line or ""))
@@ -1335,7 +1333,8 @@ function Helpers.loadPersistentClientLook()
     if persistentClientLookLoaded or globalTick < persistentClientLookNextAttemptTick then return false end
     persistentClientLookNextAttemptTick = globalTick + BRIDGE_RETRY_TICKS
     local persistence = ensureWardrobePersistence()
-    if persistence ~= nil then
+    if persistence == nil then return false end
+    do
         local existedBeforeLoad = false
         pcall(function() existedBeforeLoad = persistence.ClientLookFileExists() == true end)
         local ok, line = pcall(function()
@@ -1373,35 +1372,31 @@ function Helpers.loadPersistentClientLook()
         end
     end
 
-    local legacyLine, legacyPath, legacyReason = Helpers.readLegacyPersistentClientLookLine()
-    if legacyLine == false then
-        if persistence ~= nil then
-            persistentClientLookLoaded = true
-        end
+    local ok, legacyLine = pcall(function()
+        return persistence.ReadLegacyClientLook()
+    end)
+    if not ok then
+        Helpers.debugLog("Could not read legacy client look: " .. tostring(legacyLine))
         return false
     end
     if legacyLine == nil then
-        if persistence ~= nil then
-            pcall(function() persistence.QuarantineLegacyClientLook(legacyPath) end)
-        end
-        Helpers.debugLog("Quarantined corrupt legacy client look: " .. tostring(legacyReason))
+        persistentClientLookLoaded = true
         return false
     end
-    local restored = Helpers.restorePersistentClientLookLine(legacyLine, legacyPath)
+
+    local restored = Helpers.restorePersistentClientLookLine(
+        tostring(legacyLine), "PersistentClientLook.txt"
+    )
     if restored then
-        local migrated = false
-        if persistence ~= nil then
-            local ok, result = pcall(function()
-                return persistence.SaveMigratedClientLook(Helpers.encodePersistentClientLook(), legacyPath)
-            end)
-            migrated = ok and result == true
+        local migratedOk, migrated = pcall(function()
+            return persistence.SaveMigratedClientLook(Helpers.encodePersistentClientLook())
+        end)
+        if not migratedOk or migrated ~= true then
+            Helpers.debugLog("Legacy client look was restored in memory, but its migration failed.")
         end
-        if not migrated then
-            Helpers.debugLog("Legacy client look was restored in memory, but migration could not create its .v1.bak backup.")
-        end
-    elseif persistence ~= nil then
-        pcall(function() persistence.QuarantineLegacyClientLook(legacyPath) end)
-        Helpers.debugLog("Quarantined legacy client look that failed schema validation.")
+    else
+        pcall(function() persistence.QuarantineLegacyClientLook() end)
+        Helpers.debugLog("Legacy client look failed schema validation.")
     end
     return restored
 end
@@ -1441,64 +1436,8 @@ function Helpers.ensureVisualOverride()
     if globalTick < visualOverrideNextAttemptTick then return nil end
     visualOverrideNextAttemptTick = globalTick + BRIDGE_RETRY_TICKS
 
-    visualOverrideFailure = nil
-    local diagnostics = {}
-
-    local function diag(message)
-        diagnostics[#diagnostics + 1] = tostring(message)
-    end
-
-    if PluginPackageManager ~= nil and PluginPackageManager.LuaTryRegisterPackageTypes ~= nil then
-        pcall(function()
-            diag("AssembliesLoaded=" .. tostring(PluginPackageManager.AssembliesLoaded))
-            diag("PluginsLoaded=" .. tostring(PluginPackageManager.PluginsLoaded))
-        end)
-        local okRegisterDisplay, registerDisplay = pcall(function()
-            return PluginPackageManager.LuaTryRegisterPackageTypes("Baro Wardrobe Switcher", false)
-        end)
-        diag("RegisterDisplay=" .. tostring(okRegisterDisplay and registerDisplay))
-        local okRegisterAssembly, registerAssembly = pcall(function()
-            return PluginPackageManager.LuaTryRegisterPackageTypes("BaroWardrobeSwitcher", false)
-        end)
-        diag("RegisterAssembly=" .. tostring(okRegisterAssembly and registerAssembly))
-    else
-        diag("PluginPackageManager unavailable")
-    end
-
-    local okRegisterType, registerTypeError = pcall(function()
-        LuaUserData.RegisterType("BaroWardrobeSwitcher.VisualOverride")
-    end)
-    diag("RegisterType=" .. tostring(okRegisterType))
-    if not okRegisterType then
-        diag("RegisterTypeError=" .. tostring(registerTypeError))
-    end
-
-    local ok, result = pcall(function()
-        VisualOverride = LuaUserData.CreateStatic("BaroWardrobeSwitcher.VisualOverride", true)
-    end)
-    if not ok then
-        VisualOverride = nil
-        visualOverrideFailure = tostring(result)
-    elseif VisualOverride == nil then
-        visualOverrideFailure = "LuaCs returned no BaroWardrobeSwitcher.VisualOverride type."
-    else
-        local versionOk, loadedVersion = pcall(function()
-            return VisualOverride.GetVersion()
-        end)
-        if not versionOk or tostring(loadedVersion) ~= EXPECTED_CSHARP_VERSION then
-            visualOverrideFailure =
-                "C# visual override version mismatch: expected " ..
-                EXPECTED_CSHARP_VERSION ..
-                ", loaded " ..
-                tostring(versionOk and loadedVersion or "unknown") ..
-                ". Fully restart Barotrauma so LuaCs recompiles this mod."
-            VisualOverride = nil
-        end
-    end
-
+    VisualOverride, visualOverrideFailure = Helpers.createWardrobeApi()
     if VisualOverride ~= nil then visualOverrideNextAttemptTick = 0 end
-
-    visualOverrideDiagnostics = table.concat(diagnostics, " ")
     return VisualOverride
 end
 
@@ -1507,41 +1446,8 @@ ensureWardrobePersistence = function()
     if globalTick < wardrobePersistenceNextAttemptTick then return nil end
     wardrobePersistenceNextAttemptTick = globalTick + BRIDGE_RETRY_TICKS
 
-    wardrobePersistenceFailure = nil
-    pcall(function()
-        if PluginPackageManager ~= nil and PluginPackageManager.LuaTryRegisterPackageTypes ~= nil then
-            PluginPackageManager.LuaTryRegisterPackageTypes("Baro Wardrobe Switcher", false)
-            PluginPackageManager.LuaTryRegisterPackageTypes("BaroWardrobeSwitcher", false)
-        end
-    end)
-
-    pcall(function()
-        LuaUserData.RegisterType("BaroWardrobeSwitcher.WardrobePersistence")
-    end)
-
-    local ok, result = pcall(function()
-        return LuaUserData.CreateStatic("BaroWardrobeSwitcher.WardrobePersistence", true)
-    end)
-    if ok then
-        local versionOk, loadedVersion = pcall(function()
-            return result.GetVersion()
-        end)
-        if result ~= nil and versionOk and tostring(loadedVersion) == EXPECTED_CSHARP_VERSION then
-            WardrobePersistence = result
-            wardrobePersistenceNextAttemptTick = 0
-        else
-            WardrobePersistence = nil
-            wardrobePersistenceFailure =
-                "C# persistence version mismatch: expected " ..
-                EXPECTED_CSHARP_VERSION ..
-                ", loaded " ..
-                tostring(versionOk and loadedVersion or "unknown") ..
-                ". Fully restart Barotrauma so LuaCs recompiles this mod."
-        end
-    else
-        WardrobePersistence = nil
-        wardrobePersistenceFailure = tostring(result)
-    end
+    WardrobePersistence, wardrobePersistenceFailure = Helpers.createWardrobeApi()
+    if WardrobePersistence ~= nil then wardrobePersistenceNextAttemptTick = 0 end
     return WardrobePersistence
 end
 
@@ -1751,13 +1657,10 @@ function Helpers.visualOverrideState()
     if override == nil then
         local details = "C# visual override unavailable; check LuaCs C# compile/load log and reload."
         if CSActive ~= nil then
-            details = details .. " CSActive=" .. tostring(CSActive) .. "."
+            details = details .. " Lua sandbox=" .. tostring(CSActive == false) .. "."
         end
         if visualOverrideFailure ~= nil then
             details = details .. " Lua error: " .. visualOverrideFailure
-        end
-        if visualOverrideDiagnostics ~= nil then
-            details = details .. " Diagnostics: " .. visualOverrideDiagnostics
         end
         return {
             ready = false,
@@ -2198,6 +2101,7 @@ function Helpers.startInitialEquipGate()
     initialEquipGateStableTicks = 0
     initialEquipGateCharacterKey = nil
     initialEquipGateLastStatusTick = 0
+    Helpers.traceGeneration("gate.start", "")
 end
 
 function Helpers.currentSessionRunning()
@@ -2210,7 +2114,10 @@ end
 
 function Helpers.initialEquipGateReady(character)
     if not initialEquipGateActive then return true end
-    if character == nil or not Helpers.currentSessionRunning() then return false end
+    if character == nil or not Helpers.currentSessionRunning() then
+        Helpers.traceGeneration("gate.wait-session", "character=" .. tostring(characterStateKey(character)), "gate.wait-session")
+        return false
+    end
 
     local key = characterStateKey(character)
     if initialEquipGateCharacterKey ~= key then
@@ -2236,11 +2143,19 @@ function Helpers.initialEquipGateReady(character)
     local fallbackStable = waitedTicks >= InitialEquipFallbackTicks and stable
 
     if (quietAfterEquip and stable) or emptyStable or fallbackStable then
+        Helpers.traceGeneration("gate.release", "character=" .. tostring(key) ..
+            " waited=" .. tostring(waitedTicks) .. " stableCalls=" .. tostring(initialEquipGateStableTicks) ..
+            " seenEquip=" .. tostring(initialEquipGateSeenEquip) ..
+            " quietAfterEquip=" .. tostring(quietAfterEquip) .. " emptyStable=" .. tostring(emptyStable) ..
+            " fallbackStable=" .. tostring(fallbackStable) .. " signature=" .. tostring(signature))
         Helpers.resetInitialEquipGate()
         return true
     end
 
     if globalTick - initialEquipGateLastStatusTick >= 60 then
+        Helpers.traceGeneration("gate.wait-equipment", "character=" .. tostring(key) ..
+            " waited=" .. tostring(waitedTicks) .. " stableCalls=" .. tostring(initialEquipGateStableTicks) ..
+            " seenEquip=" .. tostring(initialEquipGateSeenEquip) .. " signature=" .. tostring(signature))
         initialEquipGateLastStatusTick = globalTick
         lastOperation = "Waiting for initial equipment to finish equipping before applying saved look."
     end
@@ -2400,6 +2315,8 @@ function Helpers.tryCaptureVisualOverride(character, item)
 end
 
 function Helpers.tryCaptureVisualOverridePrefab(character, identifier, color)
+    Helpers.traceGeneration("prefab.request", "character=" .. tostring(characterStateKey(character)) ..
+        " prefab=" .. tostring(identifier) .. " color=" .. tostring(color))
     if Helpers.ensureVisualOverride() == nil or character == nil or identifier == nil or identifier == "" then
         return false, 0, "fashion prefab identifier is empty"
     end
@@ -3184,6 +3101,7 @@ end
 -- One real item can occupy multiple managed slots. A colored look reuses only
 -- its exact item instance; otherwise prefab fallback owns the saved tint.
 function Helpers.captureFashionPayloadFromLook(character, lookData, diagnostics)
+    Helpers.traceGeneration("look.capture", "character=" .. tostring(characterStateKey(character)))
     if character == nil or lookData == nil then return false, 0, 0, "character or look is missing" end
 
     local expectedItems = 0
@@ -4541,7 +4459,11 @@ end
 
 function Helpers.singlePlayerRestoreReady(pending)
     local character = pending.character
-    if character == nil or not Helpers.currentSessionRunning() then return false end
+    if character == nil or not Helpers.currentSessionRunning() then
+        Helpers.traceGeneration("singleplayer.wait-session", "character=" .. tostring(characterStateKey(character)),
+            "singleplayer-session:" .. tostring(characterStateKey(character)))
+        return false
+    end
     local signature = Helpers.equipmentSignature(character)
     if signature == pending.signature then
         pending.stableTicks = pending.stableTicks + 1
@@ -4557,7 +4479,13 @@ function Helpers.singlePlayerRestoreReady(pending)
     local emptyStable = not pending.seenEquip and stable and
         Helpers.managedWearableSlotsAreEmpty(character)
     local fallbackStable = waitedTicks >= InitialEquipFallbackTicks and stable
-    return (quietAfterEquip and stable) or emptyStable or fallbackStable
+    local ready = (quietAfterEquip and stable) or emptyStable or fallbackStable
+    Helpers.traceGeneration(ready and "singleplayer.restore-ready" or "singleplayer.wait-equipment",
+        "character=" .. tostring(characterStateKey(character)) .. " waited=" .. tostring(waitedTicks) ..
+        " stableCalls=" .. tostring(pending.stableTicks) .. " quietAfterEquip=" .. tostring(quietAfterEquip) ..
+        " emptyStable=" .. tostring(emptyStable) .. " fallbackStable=" .. tostring(fallbackStable),
+        not ready and ("singleplayer-equipment:" .. tostring(characterStateKey(character))) or nil)
+    return ready
 end
 
 function Helpers.processPendingSinglePlayerRestores()
@@ -4676,6 +4604,8 @@ function Helpers.deferRoundStartNetworkLook(
         slotResults[entry.key] = networkLook[entry.key] ~= nil and "Waiting for initial equipment" or "Empty"
     end
     lastOperation = "Multiplayer wardrobe sync is waiting for initial equipment."
+    Helpers.traceGeneration("network.defer-equipment", "character=" .. tostring(characterKey) ..
+        " revision=" .. tostring(protocolRevision), "defer:" .. tostring(characterKey))
     return true
 end
 
@@ -4755,6 +4685,7 @@ function Helpers.storePendingNetworkApply(
     ) then
         return false
     end
+    local previous = pendingNetworkAppliesByCharacterId[characterId]
     pendingNetworkClearsByCharacterId[characterId] = nil
     pendingNetworkAppliesByCharacterId[characterId] = {
         look = copyLookData(networkLook),
@@ -4765,6 +4696,13 @@ function Helpers.storePendingNetworkApply(
         hideHair = hairHidden == true,
         protocolLook = Core.copyLook(protocolLook)
     }
+    local pending = pendingNetworkAppliesByCharacterId[characterId]
+    if previous == nil or previous.protocolRevision ~= protocolRevision or previous.attempts ~= pending.attempts then
+        Helpers.traceGeneration("network.pending", "character=" .. tostring(characterId) ..
+            " revision=" .. tostring(protocolRevision) .. " attempts=" .. tostring(pending.attempts) ..
+            " ageTicks=" .. tostring(globalTick - pending.receivedTick) ..
+            " nextAttempt=" .. tostring(pending.nextAttemptTick))
+    end
     return true
 end
 
@@ -4815,6 +4753,11 @@ function Helpers.handleNetworkLookApply(
     end
 
     local character = Helpers.findEntityById(characterId)
+    Helpers.traceGeneration("network.apply-attempt", "character=" .. tostring(characterId) ..
+        " revision=" .. tostring(protocolRevision) .. " found=" .. tostring(character ~= nil) ..
+        " localControlled=" .. tostring(character ~= nil and character == Helpers.actualControlledCharacter()) ..
+        " attempts=" .. tostring(retryState ~= nil and retryState.attempts or 0),
+        "network-attempt:" .. tostring(characterId))
     if character == nil or Helpers.visualOverrideStatus() ~= nil then
         Helpers.storePendingNetworkApply(
             characterId,
@@ -4831,6 +4774,8 @@ function Helpers.handleNetworkLookApply(
 
     local function retryAfterFailure()
         local attempts = (retryState ~= nil and (tonumber(retryState.attempts) or 0) or 0) + 1
+        Helpers.traceGeneration("network.apply-failed", "character=" .. tostring(characterId) ..
+            " revision=" .. tostring(protocolRevision) .. " attempts=" .. tostring(attempts))
         if attempts < NetworkRenderMaxAttempts then
             Helpers.storePendingNetworkApply(
                 characterId,
@@ -4867,6 +4812,9 @@ function Helpers.handleNetworkLookApply(
     end
 
     local networkVisibility = nil
+    Helpers.traceGeneration("network.execute", "character=" .. tostring(characterId) ..
+        " revision=" .. tostring(protocolRevision) ..
+        " localControlled=" .. tostring(character == Helpers.actualControlledCharacter()))
     if protocolRevision ~= nil then
         networkVisibility = protocolLook ~= nil and
             protocolLook.attachmentVisibility or
@@ -5098,6 +5046,10 @@ function Helpers.processPendingNetworkMessages()
 
     for characterId, pending in pairs(pendingNetworkAppliesByCharacterId) do
         if globalTick - pending.receivedTick > PendingNetworkMessageMaxTicks then
+            Helpers.traceGeneration("network.pending-expired", "character=" .. tostring(characterId) ..
+                " revision=" .. tostring(pending.protocolRevision) ..
+                " ageTicks=" .. tostring(globalTick - pending.receivedTick) ..
+                " attempts=" .. tostring(pending.attempts))
             pendingNetworkAppliesByCharacterId[characterId] = nil
             expired = true
         elseif globalTick >= (pending.nextAttemptTick or pending.receivedTick) then
@@ -5305,7 +5257,7 @@ function Helpers.clientLookStoragePath()
             return tostring(path)
         end
     end
-    return Helpers.clientPersistPath()
+    return "ClientLook.json"
 end
 
 function Helpers.singlePlayerProfileLabel(character)
@@ -6148,6 +6100,10 @@ end
 -- 每幀入口：處理待辦、角色狀態與介面；昂貴的新工作應使用事件或間隔檢查。
 Hook.Add("think", "barowardrobeswitcher.panel", function()
     globalTick = globalTick + 1
+    pcall(function()
+        local logger = Helpers.ensureFileLogger()
+        if logger ~= nil then logger.ObserveGenerationState() end
+    end)
 
     Helpers.handleSessionChange()
     if isSinglePlayerClient() then
@@ -6215,6 +6171,8 @@ Hook.Add("think", "barowardrobeswitcher.panel", function()
 end)
 
 Hook.Add("roundStart", "barowardrobeswitcher.notice", function()
+    Helpers.generationTraceTicks = {}
+    Helpers.traceGeneration("round.start", "")
     Helpers.handleRoundStartSessionChange()
     Helpers.startInitialEquipGate()
     if isSinglePlayerClient() then
@@ -6231,6 +6189,8 @@ Hook.Add("roundStart", "barowardrobeswitcher.notice", function()
 end)
 
 Hook.Add("item.equip", "barowardrobeswitcher.initial-equip", function(item, character)
+    Helpers.traceGeneration("item.equip", "character=" .. tostring(characterStateKey(character)) ..
+        " item=" .. tostring(Helpers.entityId(item)) .. " prefab=" .. tostring(Helpers.itemIdentifier(item)))
     Helpers.noteSinglePlayerEquipmentChange(character)
     if character ~= nil and character == lastCharacter then lastEquipmentSignature = nil end
     if character ~= controlled() and Helpers.isManagedEquippedItem(character, item) then
@@ -6253,6 +6213,7 @@ Hook.Add("item.unequip", "barowardrobeswitcher.profile-equip", function(item, ch
 end)
 
 Hook.Add("character.created", "barowardrobeswitcher.profile-character-created", function(character)
+    Helpers.traceGeneration("character.created", "character=" .. tostring(Helpers.entityId(character)))
     selectableCharactersCache = nil
     selectableCharactersCacheTick = -1
     local characterId = Helpers.entityId(character)
@@ -6301,6 +6262,7 @@ Hook.Add("character.removed", "barowardrobeswitcher.profile-character-removed", 
 end)
 
 Hook.Add("roundEnd", "barowardrobeswitcher.cleanup", function()
+    Helpers.traceGeneration("round.end", "")
     local actualId = Helpers.entityId(Helpers.actualControlledCharacter())
     local ownerId = actualId > 0 and actualId or
         tonumber(multiplayerOwnerCharacterId) or tonumber(reducerCharacterKey)

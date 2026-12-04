@@ -19,6 +19,30 @@ using LuaCsLogger = BaroWardrobeSwitcher.WardrobeFileLogger;
 
 namespace BaroWardrobeSwitcher
 {
+    internal static class WardrobeWearableGenerationPatch
+    {
+        private static void Prefix(Item __0, out WardrobeFileLogger.WearableTrace __state)
+        {
+            __state = WardrobeFileLogger.BeginWearable(__0);
+        }
+
+        private static Exception Finalizer(Exception __exception, WardrobeFileLogger.WearableTrace __state)
+        {
+            return WardrobeFileLogger.EndWearable(__state, __exception);
+        }
+    }
+
+    internal static class WardrobeRandConflictTracePatch
+    {
+        private static void Prefix(Rand.RandSync __0)
+        {
+            if (__0 != Rand.RandSync.ServerAndClient || Rand.ThreadId == 0 ||
+                Rand.ThreadId == Environment.CurrentManagedThreadId) { return; }
+            WardrobeFileLogger.TraceGeneration("rand.conflict",
+                "sync=" + __0 + " stack=" + Environment.StackTrace);
+        }
+    }
+
     internal static class WardrobeEntityRemoveAllPatch
     {
         public static void Prefix()

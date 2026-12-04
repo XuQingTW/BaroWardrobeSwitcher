@@ -231,6 +231,7 @@ namespace BaroWardrobeSwitcher
             return CaptureFashionPrefabCore(character, identifier, packedColor);
         }
 
+
         private static int CaptureFashionPrefabCore(
             Character character,
             string identifier,
@@ -238,6 +239,15 @@ namespace BaroWardrobeSwitcher
         {
             if (character == null || string.IsNullOrWhiteSpace(identifier)) { return 0; }
 
+            long previousCapture = WardrobeFileLogger.FashionCaptureId;
+            long captureId = WardrobeFileLogger.NextGenerationId();
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome = "failed";
+            WardrobeFileLogger.FashionCaptureId = captureId;
+            WardrobeFileLogger.TraceGeneration("prefab.begin",
+                "id=" + captureId + " parent=" + previousCapture +
+                " character=" + character.ID + " prefab=" + identifier +
+                " color=" + (packedColor?.ToString() ?? "default"));
             try
             {
                 Identifier prefabIdentifier = new Identifier(identifier);
@@ -252,20 +262,29 @@ namespace BaroWardrobeSwitcher
                 Item tempItem = null;
                 try
                 {
+                    WardrobeFileLogger.TraceGeneration("prefab.construct.begin", "id=" + captureId);
                     tempItem = new Item(prefab, Vector2.Zero, null, 0, false);
+                    WardrobeFileLogger.TraceGeneration("prefab.construct.end",
+                        "id=" + captureId + " allocatedItem=" + tempItem.ID);
                     // The fallback item must keep its components alive for captured
                     // animations and sounds, but it must never reserve a client-side
                     // entity ID. A server spawn can legitimately reuse that ID.
                     tempItem.FreeID();
+                    WardrobeFileLogger.TraceGeneration("prefab.id-freed", "id=" + captureId + " item=" + tempItem.ID);
                     if (packedColor.HasValue)
                     {
                         tempItem.SpriteColor = new Color(packedColor.Value);
                     }
                     int captured = CaptureFashionItemCore(character, tempItem, takeOwnership: true, out bool succeeded);
-                    if (!succeeded) { return 0; }
+                    if (!succeeded)
+                    {
+                        outcome = "capture-rejected";
+                        return 0;
+                    }
                     // Ownership was transferred to the render session. It must outlive
                     // descriptors and captured effects and is removed by session.Dispose.
                     tempItem = null;
+                    outcome = "committed-to-staging sprites=" + captured;
                     LuaCsLogger.Log($"[Baro Wardrobe Switcher] Captured {captured} wearable sprite(s) from fashion prefab fallback: {identifier}.");
                     return captured;
                 }
@@ -283,10 +302,20 @@ namespace BaroWardrobeSwitcher
             }
             catch (Exception ex)
             {
+                outcome = "exception=" + ex.GetType().Name + ": " + ex.Message;
                 string failure = $"Fashion prefab fallback failed for {identifier}: {ex.GetType().Name}: {ex.Message}";
                 GetCaptureSession(character).MarkInvalid(failure);
                 LuaCsLogger.Log("[Baro Wardrobe Switcher] " + failure + ". Activation refused.");
                 return 0;
+            }
+            finally
+            {
+                double elapsed = (System.Diagnostics.Stopwatch.GetTimestamp() - started) *
+                    1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                WardrobeFileLogger.TraceGeneration("prefab.end",
+                    "id=" + captureId + " result=" + outcome + " elapsedMs=" +
+                    elapsed.ToString("F3", System.Globalization.CultureInfo.InvariantCulture));
+                WardrobeFileLogger.FashionCaptureId = previousCapture;
             }
         }
 
